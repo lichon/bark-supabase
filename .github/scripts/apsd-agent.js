@@ -5,7 +5,7 @@
 //
 //     npx frida-compile apsd-agent.js -o apsd-agent.js -c
 //
-// Loaded by .github/scripts/probe_apsd.py into its --serve host.
+// Loaded by .github/scripts/activate_apsd.py into its --serve host.
 
 import ObjC from "frida-objc-bridge";
 

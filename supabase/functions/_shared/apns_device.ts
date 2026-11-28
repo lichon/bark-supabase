@@ -1,8 +1,15 @@
 /**
- * apsd-signed APNs device info from a GitHub Actions macOS runner.
+ * APNs device info from a GitHub Actions macOS runner.
  *
- * The caller supplies the activation-info plist; the workflow only signs it. The
- * two calls are deliberate: the runner needs minutes, far more than an Edge
+ * Two modes, chosen by the caller:
+ *
+ *  - `sign` (default): the caller supplies a complete activation-info plist;
+ *    the workflow only signs it and returns the apsd signature and chain.
+ *  - `activate`: the caller supplies only a UDID; the workflow builds the
+ *    activation-info, signs it, and submits it to albert.apple.com, returning
+ *    the CSR private key plus Albert's full response.
+ *
+ * The two calls are deliberate: the runner needs minutes, far more than an Edge
  * Function request should block. The dispatch carries a correlation id that the
  * workflow echoes into its run name, so the start call returns the exact run
  * even when dispatches overlap. The result is the JSON file inside the run's
@@ -25,6 +32,7 @@ export const DEFAULT_POLL_MS = 1_000;
 export const MAX_ACTIVATION_INFO_BYTES = 32_768;
 
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const UDID = /^[A-Za-z0-9-]{8,64}$/;
 
 export interface ApnsDeviceConfig {
   token: string;
@@ -62,20 +70,13 @@ export function parseApnsDeviceConfig(env: EnvMap): ApnsDeviceConfig {
   };
 }
 
-export interface RunSummary {
-  id: number;
-  status: string;
-  conclusion: string | null;
-  run_url: string;
-}
+export type Mode = "sign" | "activate";
 
-/** What apsd returns for the supplied activation-info. */
-export interface SignedInfo {
-  signature: string;
-  certificate_chain: string;
-}
+export type StartInput =
+  | { mode: "sign"; activationInfo: string }
+  | { mode: "activate"; udid: string };
 
-/** The activation-info arrives already built; the workflow only signs it. */
+/** Sign mode takes a complete plist; the caller owns the CSR and its key. */
 export function validateActivationInfo(value: unknown): string {
   if (typeof value !== "string" || value.trim() === "") {
     throw new BarkError("activation_info is required", 400);
@@ -96,6 +97,54 @@ export function validateActivationInfo(value: unknown): string {
   return compact;
 }
 
+/** Activate mode takes only the UDID; the runner supplies the rest. */
+export function validateUdid(value: unknown): string {
+  if (typeof value !== "string") throw new BarkError("udid is required", 400);
+  const udid = value.trim();
+  if (!UDID.test(udid)) {
+    throw new BarkError("udid must be 8-64 alphanumeric or hyphen characters", 400);
+  }
+  return udid;
+}
+
+/** Parses the POST body; an omitted `mode` means sign-only. */
+export function parseStartInput(body: unknown): StartInput {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    throw new BarkError("malformed json", 400);
+  }
+  const values = body as Record<string, unknown>;
+  const mode = values["mode"] ?? "sign";
+  if (mode === "sign") {
+    return { mode, activationInfo: validateActivationInfo(values["activation_info"]) };
+  }
+  if (mode === "activate") {
+    return { mode, udid: validateUdid(values["udid"]) };
+  }
+  throw new BarkError("mode must be sign or activate", 400);
+}
+
+export interface RunSummary {
+  id: number;
+  status: string;
+  conclusion: string | null;
+  run_url: string;
+  mode: Mode | null;
+}
+
+/**
+ * The workflow's result file. Every field is present; the mode decides which
+ * ones are meaningful, so the API returns one stable shape.
+ */
+export interface WorkflowResult {
+  mode: Mode | null;
+  signature: string | null;
+  certificate_chain: string | null;
+  private_key: string | null;
+  albert_status: number | null;
+  albert_response: string | null;
+  error: string | null;
+}
+
 interface GitHubRun {
   id: number;
   name: string;
@@ -111,11 +160,11 @@ interface GitHubArtifact {
 }
 
 export interface WorkflowClient {
-  /** Dispatches the workflow for `activationInfo` and resolves the run it created. */
-  start(activationInfo: string): Promise<RunSummary>;
+  /** Dispatches the workflow for `input` and resolves the run it created. */
+  start(input: StartInput): Promise<RunSummary>;
   getRun(runId: number): Promise<RunSummary>;
   /** The artifact's JSON payload, or `null` while the artifact is not present. */
-  getResult(runId: number): Promise<SignedInfo | null>;
+  getResult(runId: number): Promise<WorkflowResult | null>;
 }
 
 export interface GitHubClientOptions {
@@ -125,12 +174,19 @@ export interface GitHubClientOptions {
   pollMs?: number;
 }
 
+function modeFromName(name: string): Mode | null {
+  if (name.startsWith("APNs device sign ")) return "sign";
+  if (name.startsWith("APNs device activate ")) return "activate";
+  return null;
+}
+
 function mapRun(run: GitHubRun): RunSummary {
   return {
     id: run.id,
     status: run.status,
     conclusion: run.conclusion,
     run_url: run.html_url,
+    mode: modeFromName(run.name),
   };
 }
 
@@ -179,17 +235,21 @@ export function createGitHubWorkflowClient(
   }
 
   return {
-    async start(activationInfo: string): Promise<RunSummary> {
+    async start(input: StartInput): Promise<RunSummary> {
       const correlationId = crypto.randomUUID();
+      const inputs = input.mode === "sign"
+        ? {
+          mode: "sign",
+          activation_info: input.activationInfo,
+          correlation_id: correlationId,
+        }
+        : { mode: "activate", udid: input.udid, correlation_id: correlationId };
       await request(`${workflow}/dispatches`, {
         method: "POST",
-        body: JSON.stringify({
-          ref: config.ref,
-          inputs: { activation_info: activationInfo, correlation_id: correlationId },
-        }),
+        body: JSON.stringify({ ref: config.ref, inputs }),
       });
 
-      const runName = `APNs device info ${correlationId}`;
+      const runName = `APNs device ${input.mode} ${correlationId}`;
       for (let attempt = 0; attempt < pollAttempts; attempt++) {
         const { workflow_runs } = await request<{ workflow_runs: GitHubRun[] }>(
           `${workflow}/runs?event=workflow_dispatch&sort=created&direction=desc&per_page=20`,
@@ -205,7 +265,7 @@ export function createGitHubWorkflowClient(
       return mapRun(await request<GitHubRun>(`${repository}/actions/runs/${runId}`));
     },
 
-    async getResult(runId: number): Promise<SignedInfo | null> {
+    async getResult(runId: number): Promise<WorkflowResult | null> {
       const { artifacts } = await request<{ artifacts: GitHubArtifact[] }>(
         `${repository}/actions/runs/${runId}/artifacts?per_page=100`,
       );
@@ -226,7 +286,7 @@ export function createGitHubWorkflowClient(
         throw new BarkError(`workflow artifact has no ${RESULT_FILE}`, 502);
       }
       try {
-        return signedInfo(JSON.parse(new TextDecoder().decode(entry)));
+        return workflowResult(JSON.parse(new TextDecoder().decode(entry)));
       } catch (error) {
         if (error instanceof BarkError) throw error;
         throw new BarkError(`workflow artifact ${RESULT_FILE} is not JSON`, 502);
@@ -236,22 +296,52 @@ export function createGitHubWorkflowClient(
 }
 
 export interface ApnsDeviceHandlers {
-  start(activationInfo: string): Promise<Response>;
+  start(input: StartInput): Promise<Response>;
   fetch(runId: number): Promise<Response>;
 }
 
-function signedInfo(payload: unknown): SignedInfo {
+function nullableString(value: unknown, field: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new BarkError(`workflow artifact ${RESULT_FILE} has an invalid ${field}`, 502);
+  }
+  return value;
+}
+
+function workflowResult(payload: unknown): WorkflowResult {
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
     throw new BarkError(`workflow artifact ${RESULT_FILE} is not an object`, 502);
   }
-  const { signature, certificate_chain } = payload as Record<string, unknown>;
-  if (typeof signature !== "string" || typeof certificate_chain !== "string") {
-    throw new BarkError(
-      `workflow artifact ${RESULT_FILE} is missing signature or certificate_chain`,
-      502,
-    );
+  const raw = payload as Record<string, unknown>;
+  const mode = raw["mode"];
+  if (mode !== "sign" && mode !== "activate") {
+    throw new BarkError(`workflow artifact ${RESULT_FILE} has an invalid mode`, 502);
   }
-  return { signature, certificate_chain };
+  const status = raw["albert_status"];
+  if (status !== undefined && status !== null && typeof status !== "number") {
+    throw new BarkError(`workflow artifact ${RESULT_FILE} has an invalid albert_status`, 502);
+  }
+  return {
+    mode,
+    signature: nullableString(raw["signature"], "signature"),
+    certificate_chain: nullableString(raw["certificate_chain"], "certificate_chain"),
+    private_key: nullableString(raw["private_key"], "private_key"),
+    albert_status: status ?? null,
+    albert_response: nullableString(raw["albert_response"], "albert_response"),
+    error: nullableString(raw["error"], "error"),
+  };
+}
+
+function emptyResult(mode: Mode | null): WorkflowResult {
+  return {
+    mode,
+    signature: null,
+    certificate_chain: null,
+    private_key: null,
+    albert_status: null,
+    albert_response: null,
+    error: null,
+  };
 }
 
 function accepted<T>(payload: T, message: string): Envelope<T> {
@@ -260,8 +350,8 @@ function accepted<T>(payload: T, message: string): Envelope<T> {
 
 export function createApnsDeviceHandlers(client: WorkflowClient): ApnsDeviceHandlers {
   return {
-    async start(activationInfo: string): Promise<Response> {
-      const run = await client.start(activationInfo);
+    async start(input: StartInput): Promise<Response> {
+      const run = await client.start(input);
       return jsonResponse(accepted(run, "workflow dispatched"), { status: 202 });
     },
 
@@ -270,17 +360,15 @@ export function createApnsDeviceHandlers(client: WorkflowClient): ApnsDeviceHand
       if (run.status !== "completed") {
         return jsonResponse(accepted(run, "workflow running"), { status: 202 });
       }
-      if (run.conclusion !== "success") {
-        return jsonResponse(success(
-          { ...run, signature: null, certificate_chain: null },
-          `workflow ${run.conclusion}`,
-        ));
-      }
-      const signed = await client.getResult(runId);
-      if (signed === null) {
+
+      const result = await client.getResult(runId);
+      if (result === null && run.conclusion === "success") {
         return jsonResponse(accepted(run, "workflow artifact pending"), { status: 202 });
       }
-      return jsonResponse(success({ ...run, ...signed }));
+
+      const data = { ...run, ...(result ?? emptyResult(run.mode)) };
+      if (run.conclusion === "success") return jsonResponse(success(data));
+      return jsonResponse(success(data, result?.error ?? `workflow ${run.conclusion}`));
     },
   };
 }

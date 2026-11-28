@@ -1,19 +1,26 @@
 import { assertEquals, assertRejects, assertThrows } from "./asserts.ts";
 import {
+  ACTIVATION_RESULT,
+  DEFLATE_DEVICE_INFO_ZIP,
+  SIGN_DEVICE_INFO_ZIP,
+  SIGNED_RESULT,
+} from "./fixtures.ts";
+import {
   type ApnsDeviceConfig,
   authorized,
   createApnsDeviceHandlers,
   createGitHubWorkflowClient,
   MAX_ACTIVATION_INFO_BYTES,
   parseApnsDeviceConfig,
+  parseStartInput,
   type RunSummary,
-  type SignedInfo,
   unauthorizedResponse,
   validateActivationInfo,
+  validateUdid,
   type WorkflowClient,
+  type WorkflowResult,
 } from "../_shared/apns_device.ts";
 import { BarkError } from "../_shared/response.ts";
-import { DEFLATE_DEVICE_INFO_ZIP, SIGNED_INFO_PAYLOAD } from "./fixtures.ts";
 
 const CONFIG: ApnsDeviceConfig = {
   token: "github-token-value",
@@ -25,8 +32,10 @@ const CONFIG: ApnsDeviceConfig = {
   accessToken: "device-token-value",
 };
 
+const UDID = "E2E90000-0000-4000-8000-000000000001";
 const ACTIVATION_INFO = "YWN0aXZhdGlvbg==";
-const ARCHIVE_URL = "https://api.github.com/repos/owner/repo/actions/artifacts/9/zip";
+const ACTIVATE_ARCHIVE = "https://api.github.com/repos/owner/repo/actions/artifacts/9/zip";
+const SIGN_ARCHIVE = "https://api.github.com/repos/owner/repo/actions/artifacts/8/zip";
 
 function fromBase64(text: string): Uint8Array {
   return Uint8Array.from(atob(text), (character) => character.charCodeAt(0));
@@ -57,6 +66,11 @@ function request(token?: string): Request {
     method: "POST",
     headers,
   });
+}
+
+function zipResponse(base64: string): Response {
+  const zip = fromBase64(base64);
+  return new Response(zip.slice().buffer, { status: 200 });
 }
 
 Deno.test("configuration needs the GitHub and access credentials", () => {
@@ -105,10 +119,46 @@ Deno.test("validateActivationInfo rejects missing, malformed and oversized input
   assertEquals(error.code, 413);
 });
 
-Deno.test("start dispatches the custom activation-info with a correlation id", async () => {
+Deno.test("validateUdid accepts UDID shapes and trims them", () => {
+  assertEquals(validateUdid(UDID), UDID);
+  assertEquals(validateUdid(`  ${UDID}\n`), UDID);
+  assertEquals(validateUdid("a".repeat(40)), "a".repeat(40));
+  assertEquals(validateUdid("ABCDEF12-3456"), "ABCDEF12-3456");
+});
+
+Deno.test("validateUdid rejects missing and malformed input", () => {
+  assertThrows(() => validateUdid(undefined), /required/);
+  assertThrows(() => validateUdid(42), /required/);
+  assertThrows(() => validateUdid("short"), /8-64/);
+  assertThrows(() => validateUdid("not a udid"), /8-64/);
+  assertThrows(() => validateUdid("a".repeat(65)), /8-64/);
+});
+
+Deno.test("parseStartInput defaults to sign and selects the matching mode", () => {
+  assertEquals(parseStartInput({ activation_info: ACTIVATION_INFO }), {
+    mode: "sign",
+    activationInfo: ACTIVATION_INFO,
+  });
+  assertEquals(parseStartInput({ mode: "sign", activation_info: ACTIVATION_INFO }), {
+    mode: "sign",
+    activationInfo: ACTIVATION_INFO,
+  });
+  assertEquals(parseStartInput({ mode: "activate", udid: UDID }), {
+    mode: "activate",
+    udid: UDID,
+  });
+
+  assertThrows(() => parseStartInput(null), /malformed/);
+  assertThrows(() => parseStartInput([]), /malformed/);
+  assertThrows(() => parseStartInput({ mode: "sign" }), /activation_info/);
+  assertThrows(() => parseStartInput({ mode: "activate" }), /udid/);
+  assertThrows(() => parseStartInput({ mode: "other" }), /mode must be/);
+});
+
+Deno.test("sign mode dispatches the activation-info and returns a sign run", async () => {
   let correlationId = "";
   let dispatched = "";
-  let dispatchRef = "";
+  let dispatchMode = "";
   const client = createGitHubWorkflowClient(CONFIG, {
     sleep: async () => {},
     pollAttempts: 3,
@@ -119,26 +169,61 @@ Deno.test("start dispatches the custom activation-info with a correlation id", a
         assertEquals(headers["authorization"], "Bearer github-token-value");
         const body = JSON.parse(String(init?.body)) as {
           ref: string;
-          inputs: { activation_info: string; correlation_id: string };
+          inputs: { mode: string; activation_info: string; correlation_id: string };
         };
-        dispatchRef = body.ref;
+        assertEquals(body.ref, "main");
+        dispatchMode = body.inputs.mode;
         dispatched = body.inputs.activation_info;
         correlationId = body.inputs.correlation_id;
         return Promise.resolve(new Response(null, { status: 204 }));
       }
       return Promise.resolve(
-        json({ workflow_runs: [runJson(`APNs device info ${correlationId}`)] }),
+        json({ workflow_runs: [runJson(`APNs device sign ${correlationId}`)] }),
       );
     },
   });
 
-  const run = await client.start(ACTIVATION_INFO);
-  assertEquals(dispatchRef, "main");
+  const run = await client.start({ mode: "sign", activationInfo: ACTIVATION_INFO });
+  assertEquals(dispatchMode, "sign");
   assertEquals(dispatched, ACTIVATION_INFO);
   assertEquals(correlationId.length, 36);
-  assertEquals(run.id, 42);
-  assertEquals(run.status, "queued");
-  assertEquals(run.conclusion, null);
+  assertEquals(run, {
+    id: 42,
+    status: "queued",
+    conclusion: null,
+    run_url: "https://github.com/owner/repo/actions/runs/42",
+    mode: "sign",
+  });
+});
+
+Deno.test("activate mode dispatches the UDID and returns an activate run", async () => {
+  let correlationId = "";
+  let dispatched = "";
+  let dispatchMode = "";
+  const client = createGitHubWorkflowClient(CONFIG, {
+    sleep: async () => {},
+    pollAttempts: 3,
+    fetchImpl: (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/dispatches")) {
+        const body = JSON.parse(String(init?.body)) as {
+          inputs: { mode: string; udid: string; correlation_id: string };
+        };
+        dispatchMode = body.inputs.mode;
+        dispatched = body.inputs.udid;
+        correlationId = body.inputs.correlation_id;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(
+        json({ workflow_runs: [runJson(`APNs device activate ${correlationId}`)] }),
+      );
+    },
+  });
+
+  const run = await client.start({ mode: "activate", udid: UDID });
+  assertEquals(dispatchMode, "activate");
+  assertEquals(dispatched, UDID);
+  assertEquals(run.mode, "activate");
 });
 
 Deno.test("start ignores unrelated runs and waits for its own", async () => {
@@ -160,14 +245,15 @@ Deno.test("start ignores unrelated runs and waits for its own", async () => {
       }
       listCalls++;
       return Promise.resolve(json({
-        workflow_runs: listCalls === 1
-          ? [runJson("APNs device info manual")]
-          : [runJson("APNs device info manual"), runJson(`APNs device info ${correlationId}`)],
+        workflow_runs: listCalls === 1 ? [runJson("APNs device sign manual")] : [
+          runJson("APNs device sign manual"),
+          runJson(`APNs device sign ${correlationId}`),
+        ],
       }));
     },
   });
 
-  const run = await client.start(ACTIVATION_INFO);
+  const run = await client.start({ mode: "sign", activationInfo: ACTIVATION_INFO });
   assertEquals(run.id, 42);
   assertEquals(listCalls, 2);
   assertEquals(sleeps, 1);
@@ -185,7 +271,7 @@ Deno.test("start rejects when the dispatched run never appears", async () => {
   });
 
   const error = await assertRejects(
-    () => client.start(ACTIVATION_INFO),
+    () => client.start({ mode: "sign", activationInfo: ACTIVATION_INFO }),
     /did not appear/,
   ) as BarkError;
   assertEquals(error.code, 504);
@@ -206,10 +292,10 @@ Deno.test("getRun maps upstream failures without echoing the credential", async 
   assertEquals(failure.message.includes("super-secret-token"), false);
 });
 
-Deno.test("getRun maps the GitHub fields", async () => {
+Deno.test("getRun maps the GitHub fields and the mode", async () => {
   const client = createGitHubWorkflowClient(CONFIG, {
     fetchImpl: () =>
-      Promise.resolve(json(runJson("run", {
+      Promise.resolve(json(runJson("APNs device activate abc", {
         status: "completed",
         conclusion: "success",
       }))),
@@ -220,28 +306,44 @@ Deno.test("getRun maps the GitHub fields", async () => {
     status: "completed",
     conclusion: "success",
     run_url: "https://github.com/owner/repo/actions/runs/42",
+    mode: "activate",
   });
 });
 
-Deno.test("getResult unzips the signature artifact", async () => {
+Deno.test("getResult unzips the activate result", async () => {
   const client = createGitHubWorkflowClient(CONFIG, {
     fetchImpl: (input) => {
       const url = String(input);
-      if (url === ARCHIVE_URL) {
-        const zip = fromBase64(DEFLATE_DEVICE_INFO_ZIP);
-        return Promise.resolve(new Response(zip.slice().buffer, { status: 200 }));
-      }
+      if (url === ACTIVATE_ARCHIVE) return Promise.resolve(zipResponse(DEFLATE_DEVICE_INFO_ZIP));
       return Promise.resolve(json({
         artifacts: [{
           name: "apns-device-info",
           expired: false,
-          archive_download_url: ARCHIVE_URL,
+          archive_download_url: ACTIVATE_ARCHIVE,
         }],
       }));
     },
   });
 
-  assertEquals(await client.getResult(42), SIGNED_INFO_PAYLOAD);
+  assertEquals(await client.getResult(42), ACTIVATION_RESULT);
+});
+
+Deno.test("getResult unzips the sign result", async () => {
+  const client = createGitHubWorkflowClient(CONFIG, {
+    fetchImpl: (input) => {
+      const url = String(input);
+      if (url === SIGN_ARCHIVE) return Promise.resolve(zipResponse(SIGN_DEVICE_INFO_ZIP));
+      return Promise.resolve(json({
+        artifacts: [{
+          name: "apns-device-info",
+          expired: false,
+          archive_download_url: SIGN_ARCHIVE,
+        }],
+      }));
+    },
+  });
+
+  assertEquals(await client.getResult(42), SIGNED_RESULT);
 });
 
 Deno.test("getResult reports a missing or expired artifact", async () => {
@@ -256,7 +358,7 @@ Deno.test("getResult reports a missing or expired artifact", async () => {
         artifacts: [{
           name: "apns-device-info",
           expired: true,
-          archive_download_url: ARCHIVE_URL,
+          archive_download_url: ACTIVATE_ARCHIVE,
         }],
       })),
   });
@@ -264,12 +366,9 @@ Deno.test("getResult reports a missing or expired artifact", async () => {
   assertEquals(error.code, 410);
 });
 
-function stubClient(run: RunSummary, result: SignedInfo | null = null): WorkflowClient {
+function stubClient(run: RunSummary, result: WorkflowResult | null = null): WorkflowClient {
   return {
-    start: (activationInfo) => {
-      assertEquals(activationInfo, ACTIVATION_INFO);
-      return Promise.resolve(run);
-    },
+    start: () => Promise.resolve(run),
     getRun: () => Promise.resolve(run),
     getResult: () => Promise.resolve(result),
   };
@@ -280,17 +379,18 @@ const COMPLETED: RunSummary = {
   status: "completed",
   conclusion: "success",
   run_url: "https://github.com/owner/repo/actions/runs/42",
+  mode: "sign",
 };
 
 Deno.test("start answers 202 with the run to poll", async () => {
   const handlers = createApnsDeviceHandlers(stubClient({ ...COMPLETED, status: "queued" }));
-  const response = await handlers.start(ACTIVATION_INFO);
+  const response = await handlers.start({ mode: "sign", activationInfo: ACTIVATION_INFO });
   assertEquals(response.status, 202);
 
   const body = await response.json() as { code: number; data: RunSummary };
   assertEquals(body.code, 202);
   assertEquals(body.data.id, 42);
-  assertEquals(body.data.status, "queued");
+  assertEquals(body.data.mode, "sign");
 });
 
 Deno.test("fetch answers 202 while the run is not finished", async () => {
@@ -303,19 +403,34 @@ Deno.test("fetch answers 202 while the run is not finished", async () => {
   assertEquals(body.data.status, "in_progress");
 });
 
-Deno.test("fetch returns the signature and certificate chain", async () => {
-  const handlers = createApnsDeviceHandlers(stubClient(COMPLETED, SIGNED_INFO_PAYLOAD));
+Deno.test("fetch returns the sign result", async () => {
+  const handlers = createApnsDeviceHandlers(stubClient(COMPLETED, SIGNED_RESULT));
   const response = await handlers.fetch(42);
   assertEquals(response.status, 200);
 
-  const body = await response.json() as {
-    code: number;
-    data: { conclusion: string; signature: string; certificate_chain: string };
-  };
+  const body = await response.json() as { code: number; data: WorkflowResult };
   assertEquals(body.code, 200);
-  assertEquals(body.data.conclusion, "success");
-  assertEquals(body.data.signature, SIGNED_INFO_PAYLOAD.signature);
-  assertEquals(body.data.certificate_chain, SIGNED_INFO_PAYLOAD.certificate_chain);
+  assertEquals(body.data.mode, "sign");
+  assertEquals(body.data.signature, SIGNED_RESULT.signature);
+  assertEquals(body.data.certificate_chain, SIGNED_RESULT.certificate_chain);
+  assertEquals(body.data.private_key, null);
+  assertEquals(body.data.albert_response, null);
+});
+
+Deno.test("fetch returns the activate result", async () => {
+  const handlers = createApnsDeviceHandlers(stubClient(
+    { ...COMPLETED, mode: "activate" },
+    ACTIVATION_RESULT,
+  ));
+  const response = await handlers.fetch(42);
+  assertEquals(response.status, 200);
+
+  const body = await response.json() as { code: number; data: WorkflowResult };
+  assertEquals(body.code, 200);
+  assertEquals(body.data.mode, "activate");
+  assertEquals(body.data.private_key, ACTIVATION_RESULT.private_key);
+  assertEquals(body.data.albert_status, 200);
+  assertEquals(body.data.albert_response, ACTIVATION_RESULT.albert_response);
 });
 
 Deno.test("fetch keeps polling while the artifact is still pending", async () => {
@@ -324,7 +439,33 @@ Deno.test("fetch keeps polling while the artifact is still pending", async () =>
   assertEquals(response.status, 202);
 });
 
-Deno.test("fetch reports a failed run without a signature", async () => {
+Deno.test("fetch returns Albert's rejection from a failed run", async () => {
+  const rejected: WorkflowResult = {
+    ...ACTIVATION_RESULT,
+    albert_status: 403,
+    albert_response: "<b>rejected</b>",
+    error: "albert rejected the activation: rejected",
+  };
+  const handlers = createApnsDeviceHandlers(stubClient({
+    ...COMPLETED,
+    mode: "activate",
+    conclusion: "failure",
+  }, rejected));
+
+  const response = await handlers.fetch(42);
+  assertEquals(response.status, 200);
+
+  const body = await response.json() as {
+    message: string;
+    data: WorkflowResult & { conclusion: string };
+  };
+  assertEquals(body.message, rejected.error);
+  assertEquals(body.data.conclusion, "failure");
+  assertEquals(body.data.albert_status, 403);
+  assertEquals(body.data.albert_response, "<b>rejected</b>");
+});
+
+Deno.test("fetch reports a failed run with no artifact", async () => {
   const handlers = createApnsDeviceHandlers(stubClient({
     ...COMPLETED,
     conclusion: "failure",
@@ -332,14 +473,10 @@ Deno.test("fetch reports a failed run without a signature", async () => {
   const response = await handlers.fetch(42);
   assertEquals(response.status, 200);
 
-  const body = await response.json() as {
-    message: string;
-    data: { conclusion: string; signature: unknown; certificate_chain: unknown };
-  };
+  const body = await response.json() as { message: string; data: WorkflowResult };
   assertEquals(body.message, "workflow failure");
-  assertEquals(body.data.conclusion, "failure");
+  assertEquals(body.data.mode, "sign");
   assertEquals(body.data.signature, null);
-  assertEquals(body.data.certificate_chain, null);
 });
 
 Deno.test("authorization accepts only the configured bearer token", () => {

@@ -1,31 +1,44 @@
 name: APNs device info
 
-# Produces the apsd signature and certificate chain for the activation-info
-# supplied by the `apns-device` Edge Function. The API dispatches this workflow
-# with the base64 plist and a correlation id, then reads the
-# `apns-device-info` artifact. The job never builds or inspects device info; a
-# failed signature fails the job, every diagnostic step stays best-effort.
+# Signs (default) or activates an APNs identity on a fixed macOS runner. Sign
+# mode takes a complete activation-info plist and returns the apsd signature and
+# chain. Activate mode takes a UDID, builds the activation-info, signs it,
+# submits it to albert.apple.com, and returns the CSR private key plus Albert's
+# full response. The API dispatches this workflow with a correlation id and
+# reads the `apns-device-info` artifact.
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: sign (default) or activate
+        required: false
+        default: sign
+        type: choice
+        options:
+          - sign
+          - activate
       activation_info:
-        description: Base64 activation-info plist to sign
-        required: true
+        description: Base64 activation-info plist (sign mode)
+        required: false
+      udid:
+        description: UDID to activate (activate mode)
+        required: false
       correlation_id:
         description: Correlates this run with the API request
         required: false
         default: manual
 
-run-name: APNs device info ${{ inputs.correlation_id }}
+run-name: APNs device ${{ inputs.mode }} ${{ inputs.correlation_id }}
 
 permissions:
   contents: read
 
 jobs:
   device-info:
-    name: apsd on macos-latest
-    runs-on: macos-latest
+    # Pinned: the apsd signer scan is arm64e and macOS-version specific.
+    name: apsd on macos-15
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - name: Check out the probe scripts
@@ -84,11 +97,12 @@ jobs:
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet \
-            --disable-pip-version-check frida cryptography
+            --disable-pip-version-check frida cryptography httpx
           "$RUNNER_TEMP/venv/bin/python" -c \
             "import frida; print('frida', frida.__version__)"
 
       - name: Write the activation-info
+        if: inputs.mode == 'sign'
         env:
           ACTIVATION_INFO: ${{ inputs.activation_info }}
         run: |
@@ -101,28 +115,43 @@ jobs:
           PY
           test -s "$RUNNER_TEMP/activation-info.plist"
 
-      - name: Generate signed device info
+      - name: Sign with apsd
+        if: inputs.mode == 'sign'
         run: |
           set -euo pipefail
-          sudo -E "$RUNNER_TEMP/venv/bin/python" .github/scripts/probe_apsd.py \
+          sudo -E "$RUNNER_TEMP/venv/bin/python" .github/scripts/activate_apsd.py \
+            --mode sign \
             --activation-info "$RUNNER_TEMP/activation-info.plist" \
             --agent "$RUNNER_TEMP/apsd-agent.js" \
             --json "$RUNNER_TEMP/device-info.json" 2>&1 | tee "$RUNNER_TEMP/probe.txt"
-          test -s "$RUNNER_TEMP/device-info.json"
 
-      - name: Upload the signed device info
+      - name: Activate with apsd and Albert
+        if: inputs.mode == 'activate'
+        env:
+          UDID: ${{ inputs.udid }}
+        run: |
+          set -euo pipefail
+          sudo -E "$RUNNER_TEMP/venv/bin/python" .github/scripts/activate_apsd.py \
+            --mode activate \
+            --udid "$UDID" \
+            --agent "$RUNNER_TEMP/apsd-agent.js" \
+            --json "$RUNNER_TEMP/device-info.json" 2>&1 | tee "$RUNNER_TEMP/probe.txt"
+
+      - name: Upload the result
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: apns-device-info
           path: ${{ runner.temp }}/device-info.json
           retention-days: 1
+          if-no-files-found: ignore
 
       - name: Report
         if: always()
         run: |
           {
-            echo "### signed device info: ${{ job.status }}"
+            echo "### ${{ inputs.mode }}: ${{ job.status }}"
             echo '```'
-            cat "$RUNNER_TEMP/probe.txt" 2>/dev/null || echo "probe did not run"
+            cat "$RUNNER_TEMP/probe.txt" 2>/dev/null || echo "the job did not run"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

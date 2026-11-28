@@ -1,16 +1,20 @@
 /**
- * APNs device info — sign a caller-supplied activation-info, then poll the result.
+ * APNs device info — dispatch the apsd workflow, then poll the result.
  *
- * The workflow runs on a macOS GitHub runner (a Supabase Edge Function cannot
- * drive Apple's signer), so the two calls are deliberate:
+ * The workflow runs on a fixed macOS GitHub runner (a Supabase Edge Function
+ * cannot drive Apple's signer), so the two calls are deliberate:
  *
- *   POST /functions/v1/apns-device           → 202 { id, status, run_url }
- *   GET  /functions/v1/apns-device/<run_id>  → 202 while running, 200 with
- *                                              { signature, certificate_chain }
+ *   POST /functions/v1/apns-device           → 202 { id, status, run_url, mode }
+ *   GET  /functions/v1/apns-device/<run_id>  → 202 while running, 200 with the
+ *                                              workflow's result
  *
- * The POST body is `{ "activation_info": "<base64 plist>" }`; the workflow only
- * signs it. Both calls need `Authorization: Bearer <APNS_DEVICE_TOKEN>`. The
- * GitHub credential is `GITHUB_TOKEN`; it never reaches a response.
+ * The POST body selects the mode:
+ *
+ *   { "activation_info": "<base64 plist>" }            default, sign only
+ *   { "mode": "activate", "udid": "<udid>" }           apsd + Albert
+ *
+ * Both calls need `Authorization: Bearer <APNS_DEVICE_TOKEN>`. The GitHub
+ * credential is `GITHUB_TOKEN`; it never reaches a response.
  *
  * Workflow: .github/workflows/apns-device.yml
  */
@@ -20,8 +24,9 @@ import {
   createApnsDeviceHandlers,
   createGitHubWorkflowClient,
   parseApnsDeviceConfig,
+  parseStartInput,
+  type StartInput,
   unauthorizedResponse,
-  validateActivationInfo,
 } from "../_shared/apns_device.ts";
 import { ConfigError } from "../_shared/config.ts";
 import { logEvent } from "../_shared/log.ts";
@@ -41,8 +46,8 @@ import {
 
 const FUNCTION_SLUG = "apns-device";
 
-/** Reads `{ "activation_info": "<base64>" }` — the plist the workflow signs. */
-async function activationInfoFrom(request: Request): Promise<string> {
+/** Reads the mode and its input; an omitted `mode` means sign-only. */
+async function startInputFrom(request: Request): Promise<StartInput> {
   const raw = await request.text();
   if (raw.trim() === "") throw new BarkError("request body is required", 400);
 
@@ -52,10 +57,7 @@ async function activationInfoFrom(request: Request): Promise<string> {
   } catch {
     throw new BarkError("malformed json", 400);
   }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new BarkError("malformed json", 400);
-  }
-  return validateActivationInfo((parsed as Record<string, unknown>)["activation_info"]);
+  return parseStartInput(parsed);
 }
 
 export async function handler(request: Request): Promise<Response> {
@@ -84,7 +86,7 @@ export async function handler(request: Request): Promise<Response> {
   try {
     if (segments.length === 0) {
       if (method !== "POST") return methodNotAllowedResponse(["POST"]);
-      return await handlers.start(await activationInfoFrom(request));
+      return await handlers.start(await startInputFrom(request));
     }
     if (segments.length === 1 && /^\d+$/.test(segments[0])) {
       if (method !== "GET") return methodNotAllowedResponse(["GET"]);

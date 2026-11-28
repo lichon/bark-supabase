@@ -44,7 +44,7 @@ supabase/
     ├── .env.example                 # every variable, no values
     ├── bark/index.ts                # catch-all entrypoint: Deno.serve(handler)
     ├── bark-drain/index.ts          # cron worker: retry due deliveries
-    ├── apns-device/index.ts         # GitHub Actions: signed apsd device info
+    ├── apns-device/index.ts         # GitHub Actions: apsd + Albert activation
     ├── _shared/                     # config, router, params, payload, apns, jwt, store, …
     └── tests/                       # unit tests only (no database, no network)
 ```
@@ -138,12 +138,16 @@ uses the provider key the Bark project publishes (key id `LH4T9V5U4R`, team id `
 see [research D3](specs/001-bark-server-supabase/research.md). Operators with a licensed app can
 substitute their own values — it is a `supabase secrets set` operation with no code change.
 
-## Signed APNs device info
+## APNs device info
 
-`apns-device` signs a caller-supplied `activation-info` plist with Apple's `apsd` on a macOS
-runner. The runner never builds or inspects device info: the caller owns the identity, the CSR
-and the private key inside the plist. It returns the apsd signature and certificate chain. The
-runner takes minutes, so the API is two calls: `POST` starts a run, `GET` polls it.
+`apns-device` runs Apple's `apsd` signer on a fixed `macos-15` runner. It has two modes:
+
+| Mode | POST body | What the workflow does |
+|---|---|---|
+| `sign` (default) | `{ "activation_info": "<base64 plist>" }` | Signs the caller's activation-info; returns the apsd signature and chain. No Apple service is contacted. |
+| `activate` | `{ "mode": "activate", "udid": "<udid>" }` | Builds the activation-info and CSR key, signs it, calls `albert.apple.com`; returns the private key and Albert's full response. |
+
+The runner takes minutes, so the API is two calls: `POST` starts a run, `GET` polls it.
 
 The deployment needs a GitHub token with `actions: write` (dispatch) and `actions: read` (runs,
 artifacts), plus a bearer token that protects the endpoint:
@@ -158,30 +162,41 @@ Optional: `GITHUB_WORKFLOW` (default `apns-device.yml`), `GITHUB_REF` (default `
 `APNS_DEVICE_ARTIFACT` (default `apns-device-info`), `GITHUB_API_URL` (default
 `https://api.github.com`, for GitHub Enterprise or a local mock).
 
-`POST` takes the base64 plist; `activation_info` is limited to 32 KiB decoded.
-
 ```bash
 BASE=https://<ref>.supabase.co/functions/v1/apns-device
 AUTH="authorization: Bearer $APNS_DEVICE_TOKEN"
 
-# start — 202 with the run to poll
+# sign (default) — 202 with the run to poll
 run_id=$(curl -s -X POST "$BASE" -H "$AUTH" -H 'content-type: application/json' \
   -d "{\"activation_info\":\"$ACTIVATION_INFO_B64\"}" | jq -r .data.id)
 
-# poll — 202 while running, 200 with the signature and chain when ready
+# activate — explicit opt-in, UDID only
+run_id=$(curl -s -X POST "$BASE" -H "$AUTH" -H 'content-type: application/json' \
+  -d '{"mode":"activate","udid":"E2E90000-0000-4000-8000-000000000001"}' | jq -r .data.id)
+
+# poll — 202 while running, 200 when the result is ready
 curl -s "$BASE/$run_id" -H "$AUTH"
 ```
 
-The completed response carries the two artifacts:
+The result shape is the same in both modes; unused fields are `null`:
 
 ```json
 {
+  "mode": "activate",
   "signature": "<base64 apsd signature>",
-  "certificate_chain": "<base64 DER chain>"
+  "certificate_chain": "<base64 DER chain>",
+  "private_key": "-----BEGIN PRIVATE KEY-----...",
+  "albert_status": 200,
+  "albert_response": "<full response body from albert.apple.com>",
+  "error": null
 }
 ```
 
-A completed run that failed answers `200` with `conclusion` set and both fields `null`.
+A failed run still returns its artifact when there is one, plus `error` and `conclusion`.
+
+**Security:** `activate` mode writes the private key and Albert response to a workflow artifact.
+On a public repository, treat that artifact as public — use a private workflow repository or
+artifact encryption before enabling it. `sign` mode never handles the private key.
 
 ## Operator commands
 
