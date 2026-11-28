@@ -1,0 +1,128 @@
+name: APNs device info
+
+# Produces the apsd signature and certificate chain for the activation-info
+# supplied by the `apns-device` Edge Function. The API dispatches this workflow
+# with the base64 plist and a correlation id, then reads the
+# `apns-device-info` artifact. The job never builds or inspects device info; a
+# failed signature fails the job, every diagnostic step stays best-effort.
+
+on:
+  workflow_dispatch:
+    inputs:
+      activation_info:
+        description: Base64 activation-info plist to sign
+        required: true
+      correlation_id:
+        description: Correlates this run with the API request
+        required: false
+        default: manual
+
+run-name: APNs device info ${{ inputs.correlation_id }}
+
+permissions:
+  contents: read
+
+jobs:
+  device-info:
+    name: apsd on macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the probe scripts
+        uses: actions/checkout@v4
+
+      - name: Describe the runner
+        run: |
+          {
+            echo "## runner"
+            echo '```'
+            uname -a
+            sw_vers
+            echo "hw.model: $(sysctl -n hw.model)"
+            echo "kern.osversion: $(sysctl -n kern.osversion)"
+            echo "kern.osproductversion: $(sysctl -n kern.osproductversion)"
+            echo "running in a VM: $(sysctl -n kern.hv_vmm_present 2>/dev/null || echo '?')"
+            echo "SIP: $(csrutil status 2>&1 | tr -d '\n')"
+            ioreg -rd1 -c IOPlatformExpertDevice |
+              grep -E '"(IOPlatformSerialNumber|IOPlatformUUID|model)"' || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Inspect apsd
+        run: |
+          FRAMEWORK=/System/Library/PrivateFrameworks/ApplePushService.framework
+          BINARY="$FRAMEWORK/apsd"
+          {
+            echo '### apsd'
+            echo '```'
+            ls -ld "$FRAMEWORK" || echo "framework missing"
+            file "$BINARY" 2>&1 || echo "no apsd binary (dyld shared cache?)"
+            echo "codesign: $(codesign -dv "$BINARY" 2>&1 | head -6 | tr '\n' ' ')"
+            echo "launchd: $(launchctl print system/com.apple.apsd 2>&1 |
+              grep -E 'state =|path =|program =' | tr -s ' ' | tr '\n' ' ')"
+            echo "running pid: $(pgrep -x apsd | tr '\n' ' ')"
+            echo "objc class strings: $(strings -a "$BINARY" | grep -c APSCertificateProvisioner)"
+            echo "objc selector strings: $(strings -a "$BINARY" | grep -c generateClientIdentity)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The agent talks to the Objective-C runtime, and Frida 17 no longer ships
+      # the ObjC bridge, so frida-objc-bridge has to be bundled into it here.
+      - name: Build the apsd agent
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/agent"
+          cp .github/scripts/apsd-agent.js "$RUNNER_TEMP/agent/"
+          cd "$RUNNER_TEMP/agent"
+          printf '{"name":"apsd-agent","private":true,"type":"module"}\n' > package.json
+          npm install --no-audit --no-fund --silent frida-compile frida-objc-bridge
+          npx frida-compile apsd-agent.js -o "$RUNNER_TEMP/apsd-agent.js" -c
+          ls -l "$RUNNER_TEMP/apsd-agent.js"
+
+      - name: Set up the probe environment
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet \
+            --disable-pip-version-check frida cryptography
+          "$RUNNER_TEMP/venv/bin/python" -c \
+            "import frida; print('frida', frida.__version__)"
+
+      - name: Write the activation-info
+        env:
+          ACTIVATION_INFO: ${{ inputs.activation_info }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import base64, os, pathlib
+          raw = base64.b64decode(os.environ["ACTIVATION_INFO"].strip(), validate=True)
+          pathlib.Path(os.environ["RUNNER_TEMP"], "activation-info.plist").write_bytes(raw)
+          print(f"activation-info: {len(raw)} bytes")
+          PY
+          test -s "$RUNNER_TEMP/activation-info.plist"
+
+      - name: Generate signed device info
+        run: |
+          set -euo pipefail
+          sudo -E "$RUNNER_TEMP/venv/bin/python" .github/scripts/probe_apsd.py \
+            --activation-info "$RUNNER_TEMP/activation-info.plist" \
+            --agent "$RUNNER_TEMP/apsd-agent.js" \
+            --json "$RUNNER_TEMP/device-info.json" 2>&1 | tee "$RUNNER_TEMP/probe.txt"
+          test -s "$RUNNER_TEMP/device-info.json"
+
+      - name: Upload the signed device info
+        uses: actions/upload-artifact@v4
+        with:
+          name: apns-device-info
+          path: ${{ runner.temp }}/device-info.json
+          retention-days: 1
+
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "### signed device info: ${{ job.status }}"
+            echo '```'
+            cat "$RUNNER_TEMP/probe.txt" 2>/dev/null || echo "probe did not run"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

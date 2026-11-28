@@ -44,15 +44,20 @@ supabase/
     ├── .env.example                 # every variable, no values
     ├── bark/index.ts                # catch-all entrypoint: Deno.serve(handler)
     ├── bark-drain/index.ts          # cron worker: retry due deliveries
+    ├── apns-device/index.ts         # GitHub Actions: signed apsd device info
     ├── _shared/                     # config, router, params, payload, apns, jwt, store, …
     └── tests/                       # unit tests only (no database, no network)
 ```
 
+The optional `apns-device` function is paired with `.github/workflows/apns-device.yml` and the
+`.github/scripts/` it runs on a macOS runner.
+
 ## Tests
 
 Unit tests cover pure logic only — parameter normalisation, payload mapping, ES256 signing,
-APNs classification and header derivation through a stub `fetch`, route matching, retry rules,
-config validation, archive decisions. They need no database, no Docker and no network.
+APNs classification and header derivation through a stub `fetch`, GitHub workflow dispatch and
+polling, ZIP artifact reading, route matching, retry rules, config validation, archive decisions.
+They need no database, no Docker and no network.
 
 ```bash
 deno test --allow-net --allow-env --allow-read supabase/functions/tests/
@@ -83,6 +88,7 @@ supabase secrets set --env-file supabase/functions/.env.production   # never com
 supabase db push
 supabase functions deploy bark --no-verify-jwt
 supabase functions deploy bark-drain --no-verify-jwt
+supabase functions deploy apns-device --no-verify-jwt
 ```
 
 Then confirm:
@@ -131,6 +137,51 @@ provider token. The App Store Bark app's tokens belong to `me.fin.bark`, so a st
 uses the provider key the Bark project publishes (key id `LH4T9V5U4R`, team id `5U8LBRXG3A`);
 see [research D3](specs/001-bark-server-supabase/research.md). Operators with a licensed app can
 substitute their own values — it is a `supabase secrets set` operation with no code change.
+
+## Signed APNs device info
+
+`apns-device` signs a caller-supplied `activation-info` plist with Apple's `apsd` on a macOS
+runner. The runner never builds or inspects device info: the caller owns the identity, the CSR
+and the private key inside the plist. It returns the apsd signature and certificate chain. The
+runner takes minutes, so the API is two calls: `POST` starts a run, `GET` polls it.
+
+The deployment needs a GitHub token with `actions: write` (dispatch) and `actions: read` (runs,
+artifacts), plus a bearer token that protects the endpoint:
+
+```bash
+supabase functions deploy apns-device --no-verify-jwt
+supabase secrets set \
+  GITHUB_TOKEN=<pat> GITHUB_REPOSITORY=<owner/repo> APNS_DEVICE_TOKEN=<secret>
+```
+
+Optional: `GITHUB_WORKFLOW` (default `apns-device.yml`), `GITHUB_REF` (default `main`),
+`APNS_DEVICE_ARTIFACT` (default `apns-device-info`), `GITHUB_API_URL` (default
+`https://api.github.com`, for GitHub Enterprise or a local mock).
+
+`POST` takes the base64 plist; `activation_info` is limited to 32 KiB decoded.
+
+```bash
+BASE=https://<ref>.supabase.co/functions/v1/apns-device
+AUTH="authorization: Bearer $APNS_DEVICE_TOKEN"
+
+# start — 202 with the run to poll
+run_id=$(curl -s -X POST "$BASE" -H "$AUTH" -H 'content-type: application/json' \
+  -d "{\"activation_info\":\"$ACTIVATION_INFO_B64\"}" | jq -r .data.id)
+
+# poll — 202 while running, 200 with the signature and chain when ready
+curl -s "$BASE/$run_id" -H "$AUTH"
+```
+
+The completed response carries the two artifacts:
+
+```json
+{
+  "signature": "<base64 apsd signature>",
+  "certificate_chain": "<base64 DER chain>"
+}
+```
+
+A completed run that failed answers `200` with `conclusion` set and both fields `null`.
 
 ## Operator commands
 
