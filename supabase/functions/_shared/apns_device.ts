@@ -19,7 +19,7 @@
  */
 
 import { ConfigError, type EnvMap } from "./config.ts";
-import { BarkError, type Envelope, failed, jsonResponse, nowSeconds, success } from "./response.ts";
+import { BarkError, type Envelope, jsonResponse, nowSeconds, success } from "./response.ts";
 import { readZipEntry } from "./zip.ts";
 
 export const DEFAULT_API_URL = "https://api.github.com";
@@ -42,8 +42,6 @@ export interface ApnsDeviceConfig {
   artifact: string;
   /** GitHub API root; `GITHUB_API_URL` also covers GitHub Enterprise. */
   apiUrl: string;
-  /** Bearer credential the function itself requires. */
-  accessToken: string;
 }
 
 function requireEnv(env: EnvMap, name: string): string {
@@ -66,7 +64,6 @@ export function parseApnsDeviceConfig(env: EnvMap): ApnsDeviceConfig {
     ref: (env["GITHUB_REF"] ?? "").trim() || DEFAULT_REF,
     artifact: (env["APNS_DEVICE_ARTIFACT"] ?? "").trim() || DEFAULT_ARTIFACT,
     apiUrl: (env["GITHUB_API_URL"] ?? "").trim().replace(/\/+$/, "") || DEFAULT_API_URL,
-    accessToken: requireEnv(env, "APNS_DEVICE_TOKEN"),
   };
 }
 
@@ -371,28 +368,4 @@ export function createApnsDeviceHandlers(client: WorkflowClient): ApnsDeviceHand
       return jsonResponse(success(data, result?.error ?? `workflow ${run.conclusion}`));
     },
   };
-}
-
-function sameSecret(supplied: string, expected: string): boolean {
-  const encoder = new TextEncoder();
-  const left = encoder.encode(supplied);
-  const right = encoder.encode(expected);
-  let difference = left.length ^ right.length;
-  for (let index = 0; index < Math.max(left.length, right.length); index++) {
-    difference |= (left[index] ?? 0) ^ (right[index] ?? 0);
-  }
-  return difference === 0;
-}
-
-export function authorized(request: Request, token: string): boolean {
-  const header = request.headers.get("authorization") ?? "";
-  if (!header.toLowerCase().startsWith("bearer ")) return false;
-  return sameSecret(header.slice(7).trim(), token);
-}
-
-export function unauthorizedResponse(): Response {
-  return jsonResponse(failed(401, "unauthorized"), {
-    status: 401,
-    headers: { "www-authenticate": 'Bearer realm="apns-device"' },
-  });
 }

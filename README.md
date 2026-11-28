@@ -88,7 +88,7 @@ supabase secrets set --env-file supabase/functions/.env.production   # never com
 supabase db push
 supabase functions deploy bark --no-verify-jwt
 supabase functions deploy bark-drain --no-verify-jwt
-supabase functions deploy apns-device --no-verify-jwt
+supabase functions deploy apns-device
 ```
 
 Then confirm:
@@ -150,12 +150,16 @@ substitute their own values — it is a `supabase secrets set` operation with no
 The runner takes minutes, so the API is two calls: `POST` starts a run, `GET` polls it.
 
 The deployment needs a GitHub token with `actions: write` (dispatch) and `actions: read` (runs,
-artifacts), plus a bearer token that protects the endpoint:
+artifacts). The gateway verifies the caller's project JWT (`verify_jwt = true` in
+`supabase/config.toml`): requests must carry a project JWT — the anon key or a user access
+token — as `Authorization: Bearer …`, plus the matching `apikey` header. There is no
+function-specific secret.
 
 ```bash
-supabase functions deploy apns-device --no-verify-jwt
-supabase secrets set \
-  GITHUB_TOKEN=<pat> GITHUB_REPOSITORY=<owner/repo> APNS_DEVICE_TOKEN=<secret>
+supabase functions deploy apns-device
+supabase secrets set GITHUB_TOKEN=<pat> GITHUB_REPOSITORY=<owner/repo>
+# Drop the shared token left by a pre-verify_jwt deployment
+supabase secrets unset APNS_DEVICE_TOKEN
 ```
 
 Optional: `GITHUB_WORKFLOW` (default `apns-device.yml`), `GITHUB_REF` (default `main`),
@@ -163,19 +167,21 @@ Optional: `GITHUB_WORKFLOW` (default `apns-device.yml`), `GITHUB_REF` (default `
 `https://api.github.com`, for GitHub Enterprise or a local mock).
 
 ```bash
-BASE=https://<ref>.supabase.co/functions/v1/apns-device
-AUTH="authorization: Bearer $APNS_DEVICE_TOKEN"
+PROJECT=https://<ref>.supabase.co
+BASE=$PROJECT/functions/v1/apns-device
+AUTH="authorization: Bearer $SUPABASE_ANON_KEY"
+KEY="apikey: $SUPABASE_ANON_KEY"
 
 # sign (default) — 202 with the run to poll
-run_id=$(curl -s -X POST "$BASE" -H "$AUTH" -H 'content-type: application/json' \
+run_id=$(curl -s -X POST "$BASE" -H "$AUTH" -H "$KEY" -H 'content-type: application/json' \
   -d "{\"activation_info\":\"$ACTIVATION_INFO_B64\"}" | jq -r .data.id)
 
 # activate — explicit opt-in, UDID only
-run_id=$(curl -s -X POST "$BASE" -H "$AUTH" -H 'content-type: application/json' \
+run_id=$(curl -s -X POST "$BASE" -H "$AUTH" -H "$KEY" -H 'content-type: application/json' \
   -d '{"mode":"activate","udid":"E2E90000-0000-4000-8000-000000000001"}' | jq -r .data.id)
 
 # poll — 202 while running, 200 when the result is ready
-curl -s "$BASE/$run_id" -H "$AUTH"
+curl -s "$BASE/$run_id" -H "$AUTH" -H "$KEY"
 ```
 
 The result shape is the same in both modes; unused fields are `null`:
@@ -194,9 +200,11 @@ The result shape is the same in both modes; unused fields are `null`:
 
 A failed run still returns its artifact when there is one, plus `error` and `conclusion`.
 
-**Security:** `activate` mode writes the private key and Albert response to a workflow artifact.
-On a public repository, treat that artifact as public — use a private workflow repository or
-artifact encryption before enabling it. `sign` mode never handles the private key.
+**Security:** gateway JWT verification accepts the project anon key, so anyone holding it can
+dispatch runs; treat this endpoint as internal. `activate` mode also writes the private key and
+Albert response to a workflow artifact. On a public repository, treat that artifact as public —
+use a private workflow repository or artifact encryption before enabling it. `sign` mode never
+handles the private key.
 
 ## Operator commands
 

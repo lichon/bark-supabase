@@ -7,14 +7,12 @@ import {
 } from "./fixtures.ts";
 import {
   type ApnsDeviceConfig,
-  authorized,
   createApnsDeviceHandlers,
   createGitHubWorkflowClient,
   MAX_ACTIVATION_INFO_BYTES,
   parseApnsDeviceConfig,
   parseStartInput,
   type RunSummary,
-  unauthorizedResponse,
   validateActivationInfo,
   validateUdid,
   type WorkflowClient,
@@ -29,7 +27,6 @@ const CONFIG: ApnsDeviceConfig = {
   ref: "main",
   artifact: "apns-device-info",
   apiUrl: "https://api.github.com",
-  accessToken: "device-token-value",
 };
 
 const UDID = "E2E90000-0000-4000-8000-000000000001";
@@ -59,25 +56,15 @@ function runJson(name: string, overrides: Record<string, unknown> = {}): Record<
   };
 }
 
-function request(token?: string): Request {
-  const headers: Record<string, string> = {};
-  if (token !== undefined) headers["authorization"] = `Bearer ${token}`;
-  return new Request("https://project-ref.supabase.co/functions/v1/apns-device", {
-    method: "POST",
-    headers,
-  });
-}
-
 function zipResponse(base64: string): Response {
   const zip = fromBase64(base64);
   return new Response(zip.slice().buffer, { status: 200 });
 }
 
-Deno.test("configuration needs the GitHub and access credentials", () => {
+Deno.test("configuration needs the GitHub credentials", () => {
   const env = {
     GITHUB_TOKEN: "github-token",
     GITHUB_REPOSITORY: "owner/repo",
-    APNS_DEVICE_TOKEN: "access",
   };
 
   const config = parseApnsDeviceConfig(env);
@@ -97,7 +84,6 @@ Deno.test("configuration needs the GitHub and access credentials", () => {
   );
 
   assertThrows(() => parseApnsDeviceConfig({ ...env, GITHUB_TOKEN: "" }), /GITHUB_TOKEN/);
-  assertThrows(() => parseApnsDeviceConfig({ ...env, APNS_DEVICE_TOKEN: "" }), /APNS_DEVICE_TOKEN/);
   assertThrows(() => parseApnsDeviceConfig({ ...env, GITHUB_REPOSITORY: "nope" }), /owner\/repo/);
 });
 
@@ -477,21 +463,4 @@ Deno.test("fetch reports a failed run with no artifact", async () => {
   assertEquals(body.message, "workflow failure");
   assertEquals(body.data.mode, "sign");
   assertEquals(body.data.signature, null);
-});
-
-Deno.test("authorization accepts only the configured bearer token", () => {
-  assertEquals(authorized(request("device-token-value"), "device-token-value"), true);
-  assertEquals(authorized(request("wrong"), "device-token-value"), false);
-  assertEquals(authorized(request(), "device-token-value"), false);
-  assertEquals(
-    authorized(
-      new Request("https://example.test", { headers: { authorization: "Basic abc" } }),
-      "device-token-value",
-    ),
-    false,
-  );
-
-  const response = unauthorizedResponse();
-  assertEquals(response.status, 401);
-  assertEquals(response.headers.get("www-authenticate"), 'Bearer realm="apns-device"');
 });

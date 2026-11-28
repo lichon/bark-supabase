@@ -13,20 +13,19 @@
  *   { "activation_info": "<base64 plist>" }            default, sign only
  *   { "mode": "activate", "udid": "<udid>" }           apsd + Albert
  *
- * Both calls need `Authorization: Bearer <APNS_DEVICE_TOKEN>`. The GitHub
- * credential is `GITHUB_TOKEN`; it never reaches a response.
+ * The platform verifies the caller's project JWT (`verify_jwt = true`); there is
+ * no function-specific access token. The GitHub credential is `GITHUB_TOKEN`;
+ * it never reaches a response.
  *
  * Workflow: .github/workflows/apns-device.yml
  */
 
 import {
-  authorized,
   createApnsDeviceHandlers,
   createGitHubWorkflowClient,
   parseApnsDeviceConfig,
   parseStartInput,
   type StartInput,
-  unauthorizedResponse,
 } from "../_shared/apns_device.ts";
 import { ConfigError } from "../_shared/config.ts";
 import { logEvent } from "../_shared/log.ts";
@@ -74,16 +73,14 @@ export async function handler(request: Request): Promise<Response> {
     throw error;
   }
 
-  if (!authorized(request, config.accessToken)) return unauthorizedResponse();
-
   const remainder = stripPrefix(new URL(request.url).pathname, FUNCTION_SLUG);
   if (remainder === null) return notFoundResponse();
 
   const segments = splitPath(remainder);
   const method = request.method.toUpperCase();
-  const handlers = createApnsDeviceHandlers(createGitHubWorkflowClient(config));
 
   try {
+    const handlers = createApnsDeviceHandlers(createGitHubWorkflowClient(config));
     if (segments.length === 0) {
       if (method !== "POST") return methodNotAllowedResponse(["POST"]);
       return await handlers.start(await startInputFrom(request));

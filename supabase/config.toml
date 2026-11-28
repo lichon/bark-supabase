@@ -395,6 +395,10 @@ deno_version = 2
 # [edge_runtime.secrets]
 # secret_key = "env(SECRET_VALUE)"
 
+[functions.apns-device]
+# Verify the caller's project JWT at the gateway before the function runs.
+verify_jwt = true
+
 [analytics]
 enabled = true
 port = 54327
